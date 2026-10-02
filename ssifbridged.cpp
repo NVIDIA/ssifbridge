@@ -116,7 +116,7 @@ class SsifChannel
 
   protected:
     bool handleGetSysIfCap(uint8_t netfn, uint8_t cmd,
-                           const std::vector<uint8_t>& data);
+                           const std::vector<uint8_t>& data, uint8_t msgNum);
     std::array<uint8_t, ssifMessageSize> xferBuffer{};
     std::shared_ptr<boost::asio::io_context> io;
     std::shared_ptr<sdbusplus::asio::connection> bus;
@@ -196,7 +196,8 @@ void SsifChannel::asyncRead()
 }
 
 bool SsifChannel::handleGetSysIfCap(uint8_t netfn, uint8_t cmd,
-                                    const std::vector<uint8_t>& data)
+                                    const std::vector<uint8_t>& data,
+                                    uint8_t msgNum)
 {
     if (netfn != ipmiNetFnApp || cmd != ipmiCmdGetSysIfCap)
     {
@@ -207,10 +208,11 @@ bool SsifChannel::handleGetSysIfCap(uint8_t netfn, uint8_t cmd,
         return false;
     }
 
-    std::vector<uint8_t> rsp(sizeof(ipmiSsifCapLenField) + ipmiHdrSize +
+    std::vector<uint8_t> rsp(sizeof(IpmiSsifMsgHeader) + ipmiHdrSize +
                              ipmiCcSize + ipmiSsifCapPayloadLen);
     std::memcpy(rsp.data(), &ipmiSsifCapLenField, sizeof(ipmiSsifCapLenField));
-    size_t idx = sizeof(ipmiSsifCapLenField);
+    rsp[sizeof(ipmiSsifCapLenField)] = msgNum;
+    size_t idx = sizeof(IpmiSsifMsgHeader);
     rsp[idx++] = static_cast<uint8_t>(
         ((ipmiNetFnApp + 1) << netFnShift) | (prevReqCmd.lun & lunMask));
     rsp[idx++] = ipmiCmdGetSysIfCap;
@@ -487,7 +489,7 @@ void SsifChannel::processMessage(const boost::system::error_code& ecRd,
     std::vector<uint8_t> data(rawIter + sizeofLenField + 2, rawEnd);
     // Identify the physical host which submitted this request.
     std::map<std::string, std::variant<int>> options{{"hostId", hostId}};
-    if (handleGetSysIfCap(netfn, cmd, data))
+    if (handleGetSysIfCap(netfn, cmd, data, header->msgNum))
     {
         return;
     }
