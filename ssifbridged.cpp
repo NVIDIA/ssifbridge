@@ -101,18 +101,15 @@ class SsifChannel
         std::tuple<uint8_t, uint8_t, uint8_t, uint8_t, std::vector<uint8_t>>;
 
     void afterMethodCall(const boost::system::error_code& ec,
-                         const IpmiDbusRspType& response, uint8_t msgNum);
+                         const IpmiDbusRspType& response, uint8_t msgNum,
+                         uint64_t reqId);
     void processMessage(const boost::system::error_code& ecRd, size_t rlen);
     // reqCmd captured by value at arm time to frame the keep-alive
-    void rspTimerHandler(const boost::system::error_code& ec, IpmiCmd reqCmd);
+    void rspTimerHandler(const boost::system::error_code& ec, IpmiCmd reqCmd,
+                         uint64_t reqId);
     int showNumOfReqNotRsp() const;
     boost::asio::posix::stream_descriptor dev;
     IpmiCmd prevReqCmd{};
-    /* Set when a timeout response has already been sent for the current
-     * request; cleared on each new incoming request.  Ensures any late
-     * D-Bus response is dropped so the host never receives two responses
-     * for one request. */
-    bool timedOut = false;
 
   protected:
     bool handleGetSysIfCap(uint8_t netfn, uint8_t cmd,
@@ -124,11 +121,14 @@ class SsifChannel
     bool verbose;
     bool logRaw;
     int hostId;
-    /* This variable is always 0 when a request is responded properly,
-     * any value larger than 0 meaning there is/are request(s) which
-     * not processed properly
+    /* number of requests ipmid has not answered yet, more than one when the
+     * host stopped waiting and sent the next request
      * */
     int numberOfReqNotRsp = 0;
+    /* running number of the newest request, moves on when its reply is sent so
+     * that the host never gets two replies for one request
+     * */
+    uint64_t newestReqId = 0;
     // consecutive read failures; bail out only after a persistent run
     size_t consecutiveReadErrors = 0;
     static constexpr size_t maxConsecutiveReadErrors = 10;
@@ -223,6 +223,7 @@ bool SsifChannel::handleGetSysIfCap(uint8_t netfn, uint8_t cmd,
     rsp[idx++] = ipmiSsifMaxRecvMsgSize;
 
     numberOfReqNotRsp--;
+    newestReqId++;
     rspTimer.cancel();
     boost::system::error_code ecWr;
     size_t wlen = boost::asio::write(dev, boost::asio::buffer(rsp), ecWr);
@@ -239,12 +240,13 @@ int SsifChannel::showNumOfReqNotRsp() const
 }
 
 void SsifChannel::rspTimerHandler(const boost::system::error_code& ec,
-                                  IpmiCmd reqCmd)
+                                  IpmiCmd reqCmd, uint64_t reqId)
 {
-    if (ec == boost::asio::error::operation_aborted)
+    if (ec == boost::asio::error::operation_aborted || reqId != newestReqId)
     {
         return;
     }
+    newestReqId++;
     std::vector<uint8_t> rsp;
     constexpr uint8_t ccResponseNotAvailable = 0xce;
     rsp.resize(sizeofLenField + sizeof(reqCmd.cmd) + sizeof(reqCmd.netfn) +
@@ -264,8 +266,6 @@ void SsifChannel::rspTimerHandler(const boost::system::error_code& ec,
                           (reqCmd.lun & SsifChannel::lunMask);
     rsp[sizeofLenField + 1] = reqCmd.cmd;
     rsp[sizeofLenField + 2] = ccResponseNotAvailable;
-
-    ssifchannel->timedOut = true;
 
     boost::system::error_code ecWr;
 
@@ -287,7 +287,7 @@ void SsifChannel::rspTimerHandler(const boost::system::error_code& ec,
 
 void SsifChannel::afterMethodCall(const boost::system::error_code& ec,
                                   const IpmiDbusRspType& response,
-                                  uint8_t msgNum)
+                                  uint8_t msgNum, uint64_t reqId)
 {
     std::vector<uint8_t> rsp;
     const auto& [netfn, lun, cmd, cc, payload] = response;
@@ -308,20 +308,11 @@ void SsifChannel::afterMethodCall(const boost::system::error_code& ec,
         return;
     }
 
-    if (timedOut ||
-        (prevReqCmd.netfn != (netfn - 1) || prevReqCmd.lun != lun ||
-         prevReqCmd.cmd != cmd) ||
-        ((prevReqCmd.netfn == (netfn - 1) && prevReqCmd.lun == lun &&
-          prevReqCmd.cmd == cmd) &&
-         numberOfReqNotRsp != 0))
+    if (reqId != newestReqId)
     {
         /* Only send response to the last request command to void
          * duplicated response which makes host driver confused and
          * failed to create interface
-         *
-         * Drop responses which are (1) different from the request
-         * (2) parameters are the same as request but handshake flow
-         * are in duplicated request state
          * */
         if (verbose)
         {
@@ -337,6 +328,7 @@ void SsifChannel::afterMethodCall(const boost::system::error_code& ec,
         }
         return;
     }
+    newestReqId++;
     rsp.resize(sizeofLenField + sizeof(netfn) + sizeof(cmd) + sizeof(cc) +
                payload.size());
 
@@ -449,13 +441,13 @@ void SsifChannel::processMessage(const boost::system::error_code& ecRd,
 
     /* there is a request coming */
     numberOfReqNotRsp++;
-    timedOut = false;
+    newestReqId++;
     // start response timer; capture this request's cmd for the keep-alive
     rspTimer.expires_after(std::chrono::microseconds(hostReqTimeout));
-    rspTimer.async_wait(
-        [this, reqCmd{prevReqCmd}](const boost::system::error_code& ec) {
-            rspTimerHandler(ec, reqCmd);
-        });
+    rspTimer.async_wait([this, reqCmd{prevReqCmd}, reqId{newestReqId}](
+                            const boost::system::error_code& ec) {
+        rspTimerHandler(ec, reqCmd, reqId);
+    });
 
     if (verbose)
     {
@@ -504,9 +496,10 @@ void SsifChannel::processMessage(const boost::system::error_code& ecRd,
      */
     static constexpr unsigned int dbusTimeout = 60000000;
     bus->async_method_call_timed(
-        [this, msgNum{header->msgNum}](const boost::system::error_code& ec,
-                                       const IpmiDbusRspType& response) {
-            afterMethodCall(ec, response, msgNum);
+        [this, msgNum{header->msgNum},
+         reqId{newestReqId}](const boost::system::error_code& ec,
+                             const IpmiDbusRspType& response) {
+            afterMethodCall(ec, response, msgNum, reqId);
         },
         ipmiQueueService, ipmiQueuePath, ipmiQueueIntf, ipmiQueueMethod,
         dbusTimeout, netfn, lun, cmd, data, options);
